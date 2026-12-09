@@ -19,6 +19,7 @@ import androidx.core.app.ServiceCompat
 import com.backup.drivefull.MainActivity
 import com.backup.drivefull.backup.BackupItem
 import com.backup.drivefull.backup.BackupPhase
+import com.backup.drivefull.backup.BackupProgressState
 import com.backup.drivefull.backup.BackupScanner
 import com.backup.drivefull.backup.BackupStateHolder
 import com.backup.drivefull.backup.FormatUtils

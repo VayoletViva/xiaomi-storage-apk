@@ -270,29 +270,31 @@ class GoogleDriveClient(private val context: Context) {
       }
 
       try {
-        httpClient.newCall(reqBuilder.build()).execute().use { response ->
-          val code = response.code
-          if (code in 200..299) {
-            val location = response.header("Location")
-            if (!location.isNullOrBlank()) return location
-            throw IOException("Google Drive не вернул заголовок Location для resumable-сессии")
-          }
-          val errBody = response.body?.string() ?: ""
-          if (code == 401 && attempt < 2) {
-            forceRefresh = true
-            attempt++
-            continue
-          }
-          if (code == 404 && errBody.contains("notFound", ignoreCase = true)) {
-            throw DriveFolderNotFoundException("Родительская папка $parentFolderId не найдена")
-          }
-          if ((code == 429 || code == 403 || code in 500..599) && attempt < 6) {
-            attempt++
-            delay(backoffMs(attempt))
-            continue
-          }
-          throw IOException("Ошибка старта загрузки '$fileName' (HTTP $code): $errBody")
+        val (code, location, errBody) = httpClient.newCall(reqBuilder.build()).execute().use { response ->
+          Triple(
+            response.code,
+            response.header("Location").orEmpty(),
+            if (response.code in 200..299) "" else (response.body?.string() ?: "")
+          )
         }
+        if (code in 200..299) {
+          if (location.isNotBlank()) return location
+          throw IOException("Google Drive не вернул заголовок Location для resumable-сессии")
+        }
+        if (code == 401 && attempt < 2) {
+          forceRefresh = true
+          attempt++
+          continue
+        }
+        if (code == 404 && errBody.contains("notFound", ignoreCase = true)) {
+          throw DriveFolderNotFoundException("Родительская папка $parentFolderId не найдена")
+        }
+        if ((code == 429 || code == 403 || code in 500..599) && attempt < 6) {
+          attempt++
+          delay(backoffMs(attempt))
+          continue
+        }
+        throw IOException("Ошибка старта загрузки '$fileName' (HTTP $code): $errBody")
       } catch (e: CancellationException) {
         throw e
       } catch (e: DriveFolderNotFoundException) {
@@ -402,51 +404,51 @@ class GoogleDriveClient(private val context: Context) {
             .build()
 
           try {
-            httpClient.newCall(putRequest).execute().use { resp ->
-              val code = resp.code
-              when {
-                code == 200 || code == 201 -> {
-                  val respStr = resp.body?.string() ?: "{}"
-                  onBytesUploaded((effectiveTotal - currentOffset).coerceAtLeast(0L))
-                  val id = try {
-                    JSONObject(respStr).optString("id", "uploaded")
-                  } catch (_: Exception) {
-                    "uploaded"
-                  }
-                  return id
+            val (code, rangeHeader, respBodyStr) = httpClient.newCall(putRequest).execute().use { resp ->
+              Triple(
+                resp.code,
+                resp.header("Range"),
+                if (resp.code == 308) "" else (resp.body?.string() ?: "")
+              )
+            }
+            when {
+              code == 200 || code == 201 -> {
+                onBytesUploaded((effectiveTotal - currentOffset).coerceAtLeast(0L))
+                val id = try {
+                  JSONObject(respBodyStr.ifBlank { "{}" }).optString("id", "uploaded")
+                } catch (_: Exception) {
+                  "uploaded"
                 }
+                return id
+              }
 
-                code == 308 -> {
-                  val rangeHeader = resp.header("Range")
-                  val nextOffset = parseNextOffsetFromRange(rangeHeader, endByteInclusive + 1)
-                  val advanced = (nextOffset - currentOffset).coerceAtLeast(0L)
-                  onBytesUploaded(advanced)
-                  if (nextOffset != endByteInclusive + 1) {
-                    // Сервер принял меньше байт, чем отправлено — переоткрываем поток с нужного смещения
-                    currentOffset = nextOffset
-                    break
-                  } else {
-                    currentOffset = nextOffset
-                    retryCount = 0
-                  }
+              code == 308 -> {
+                val nextOffset = parseNextOffsetFromRange(rangeHeader, endByteInclusive + 1)
+                val advanced = (nextOffset - currentOffset).coerceAtLeast(0L)
+                onBytesUploaded(advanced)
+                if (nextOffset != endByteInclusive + 1) {
+                  // Сервер принял меньше байт, чем отправлено — переоткрываем поток с нужного смещения
+                  currentOffset = nextOffset
+                  break
+                } else {
+                  currentOffset = nextOffset
+                  retryCount = 0
                 }
+              }
 
-                code == 404 || code == 410 -> {
-                  throw ResumableSessionExpiredException("Сессия загрузки истекла ($code)")
-                }
+              code == 404 || code == 410 -> {
+                throw ResumableSessionExpiredException("Сессия загрузки истекла ($code)")
+              }
 
-                code == 429 || code == 403 || code in 500..599 -> {
-                  val errStr = resp.body?.string() ?: ""
-                  if (code == 403 && errStr.contains("storageQuotaExceeded", ignoreCase = true)) {
-                    throw IOException("На Google Диске закончилось свободное место (storageQuotaExceeded)!")
-                  }
-                  throw RecoverableChunkException("Временный ответ Google Drive HTTP $code")
+              code == 429 || code == 403 || code in 500..599 -> {
+                if (code == 403 && respBodyStr.contains("storageQuotaExceeded", ignoreCase = true)) {
+                  throw IOException("На Google Диске закончилось свободное место (storageQuotaExceeded)!")
                 }
+                throw RecoverableChunkException("Временный ответ Google Drive HTTP $code")
+              }
 
-                else -> {
-                  val errStr = resp.body?.string() ?: ""
-                  throw IOException("Ошибка загрузки чанка HTTP $code: $errStr")
-                }
+              else -> {
+                throw IOException("Ошибка загрузки чанка HTTP $code: $respBodyStr")
               }
             }
           } catch (e: CancellationException) {
@@ -481,7 +483,7 @@ class GoogleDriveClient(private val context: Context) {
       }
     }
 
-    "uploaded"
+    return "uploaded"
   }
 
   private data class OffsetProbeResult(
@@ -549,29 +551,28 @@ class GoogleDriveClient(private val context: Context) {
       forceRefresh = false
 
       try {
-        httpClient.newCall(buildRequest(token)).execute().use { response ->
-          val bodyStr = response.body?.string() ?: "{}"
-          val code = response.code
-          if (code in 200..299) {
-            return if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
-          }
-          if (code == 401 && attempt < 2) {
-            forceRefresh = true
-            attempt++
-            continue
-          }
-          if ((code == 429 || code == 403 || code in 500..599) && attempt < 5) {
-            if (code == 403 && !bodyStr.contains("rateLimit", ignoreCase = true) &&
-              !bodyStr.contains("userRateLimit", ignoreCase = true)
-            ) {
-              throw IOException("Доступ запрещён Google Drive API (403): $bodyStr")
-            }
-            attempt++
-            delay(backoffMs(attempt))
-            continue
-          }
-          throw IOException("Ошибка Google Drive API ($code): $bodyStr")
+        val (code, bodyStr) = httpClient.newCall(buildRequest(token)).execute().use { response ->
+          Pair(response.code, response.body?.string() ?: "{}")
         }
+        if (code in 200..299) {
+          return if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
+        }
+        if (code == 401 && attempt < 2) {
+          forceRefresh = true
+          attempt++
+          continue
+        }
+        if ((code == 429 || code == 403 || code in 500..599) && attempt < 5) {
+          if (code == 403 && !bodyStr.contains("rateLimit", ignoreCase = true) &&
+            !bodyStr.contains("userRateLimit", ignoreCase = true)
+          ) {
+            throw IOException("Доступ запрещён Google Drive API (403): $bodyStr")
+          }
+          attempt++
+          delay(backoffMs(attempt))
+          continue
+        }
+        throw IOException("Ошибка Google Drive API ($code): $bodyStr")
       } catch (e: CancellationException) {
         throw e
       } catch (e: IOException) {
